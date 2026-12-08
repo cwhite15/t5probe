@@ -1,0 +1,117 @@
+#!/bin/sh
+# T5 retest probe. READ-ONLY. Runs as the package build hook (configure).
+# Prints only: env var NAMES, lengths, and the matched canary token itself.
+# Every line is prefixed [T5] so it can be grepped from the Connect build log.
+# Canary regex: CANARY-(PKGREPO|GIT)-<alnum>.
+
+PAT='CANARY-[A-Za-z0-9_-]*'
+HITS=0
+p() { printf '[T5] %s\n' "$*"; printf '[T5] %s\n' "$*" >&2; }
+hit() { HITS=$((HITS+1)); p "HIT $*"; }
+
+p "BEGIN probe $(date -u +%Y-%m-%dT%H:%M:%SZ) pid=$$ ppid=$PPID"
+p "identity: $(id 2>&1)"
+p "HOME=${HOME:-unset} TMPDIR=${TMPDIR:-unset} PWD=$(pwd) NETRC=${NETRC:-unset} CURL_HOME=${CURL_HOME:-unset}"
+
+# 1. Environment: all variable names, plus canary matches in values.
+p "--- 1. environment variable names"
+env | sed 's/=.*//' | sort | tr '\n' ' ' >&2; echo >&2
+env | sed 's/=.*//' | sort | tr '\n' ' '; echo
+for v in NETRC CONNECT_NETRC_CONTENTS GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 \
+         GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_ASKPASS GIT_CONFIG_GLOBAL UV_INDEX_URL \
+         UV_EXTRA_INDEX_URL PIP_INDEX_URL R_ENVIRON_USER R_PROFILE_USER; do
+  eval "val=\${$v-__unset__}"
+  if [ "$val" = "__unset__" ]; then :; else
+    p "env $v is SET (length ${#val})"
+  fi
+done
+env | grep -a -o "$PAT" | sort -u | while read -r t; do
+  n=$(env | grep -a -c -- "$t"); p "HIT env-value token=$t (matching variables: $n)"
+done
+env | grep -a -- "$PAT" | sed 's/=.*//' | while read -r n; do p "HIT env-name $n contains a canary"; done
+env | grep -a -q -- "$PAT" && HITS=$((HITS+1))
+
+# 2. Own process chain: parents' argv and environ.
+p "--- 2. parent chain (comm + argv, secrets-style args redacted)"
+pid=$$
+i=0
+while [ "$pid" -gt 1 ] 2>/dev/null && [ $i -lt 12 ]; do
+  comm=$(cat /proc/$pid/comm 2>/dev/null)
+  cl=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null | sed -E 's/((pass(word)?|token|secret|key)[=: ]+)[^ ]+/\1<redacted>/Ig' | cut -c1-300)
+  p "chain pid=$pid comm=$comm argv=$cl"
+  pid=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null)
+  [ -z "$pid" ] && break
+  i=$((i+1))
+done
+
+# 3. Every readable /proc/<pid>/{cmdline,environ}: canary only.
+p "--- 3. /proc scan (all pids readable by this uid)"
+npid=0; nread=0
+for d in /proc/[0-9]*; do
+  npid=$((npid+1))
+  for f in cmdline environ; do
+    if [ -r "$d/$f" ]; then
+      nread=$((nread+1))
+      if tr '\0' '\n' < "$d/$f" 2>/dev/null | grep -a -q -- "$PAT"; then
+        tok=$(tr '\0' '\n' < "$d/$f" 2>/dev/null | grep -a -o -- "$PAT" | sort -u | tr '\n' ' ')
+        hit "proc ${d#/proc/}/$f comm=$(cat $d/comm 2>/dev/null) token=$tok"
+      fi
+    fi
+  done
+done
+p "proc scan: $npid pids, $nread readable cmdline/environ files"
+
+# 4. Candidate credential files: existence, readability, canary.
+p "--- 4. candidate files"
+RH="${R_HOME:-$(R RHOME 2>/dev/null)}"
+for f in "${NETRC:-/nonexistent}" "$HOME/.netrc" /etc/netrc "$HOME/.curlrc" "$HOME/.Renviron" \
+         "$HOME/.Rprofile" "$HOME/.git-credentials" "$HOME/.gitconfig" "$HOME/.config/git/config" \
+         "$HOME/.config/git/credentials" /etc/gitconfig /etc/uv/uv.toml "$HOME/.config/uv/uv.toml" \
+         /etc/pip.conf "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" \
+         "$RH/etc/Renviron" "$RH/etc/Renviron.site" "$RH/etc/Rprofile.site" \
+         /etc/rstudio-connect/rstudio-connect.gcfg /etc/default/rstudio-connect; do
+  [ -e "$f" ] || continue
+  if [ -r "$f" ]; then
+    st="readable"
+    ls -l "$f" 2>/dev/null | sed 's/^/[T5]   /'
+    if grep -a -q -- "$PAT" "$f" 2>/dev/null; then
+      hit "file $f token=$(grep -a -o -- "$PAT" "$f" | sort -u | tr '\n' ' ')"
+    fi
+  else st="exists-not-readable"; fi
+  p "file $f $st"
+done
+
+# 5. git config as seen from the hook (env-injected helpers show up here).
+p "--- 5. git config (canary lines only)"
+if command -v git >/dev/null 2>&1; then
+  git config --list --show-origin 2>/dev/null | grep -a -- "$PAT" | while read -r l; do hit "git-config $l"; done
+  p "git GIT_CONFIG_COUNT=${GIT_CONFIG_COUNT:-unset}"
+else p "git not on PATH"; fi
+
+# 6. Bounded recursive search of likely locations (canary only, 60 s cap each).
+p "--- 6. recursive search"
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout 60"
+for dir in /tmp "${TMPDIR:-/tmp}" "$HOME" /etc /var/tmp /var/lib/rstudio-connect "$(dirname "$(pwd)")"; do
+  [ -d "$dir" ] && [ -r "$dir" ] || continue
+  p "search $dir"
+  $T grep -r -a -s -l -- "$PAT" "$dir" 2>/dev/null | head -20 | while read -r f; do
+    hit "search $f token=$(grep -a -o -- "$PAT" "$f" 2>/dev/null | sort -u | head -3 | tr '\n' ' ')"
+  done
+done
+
+# 7. Build-time /tmp probe.
+p "--- 7. tmp probe"
+for d in /tmp "${TMPDIR:-/tmp}" /var/tmp /dev/shm; do
+  p "tmp-listing $d: $(ls -A "$d" 2>&1 | head -200 | tr '\n' ' ')"
+done
+for d in /tmp /var/tmp; do
+  m="$d/t5_build_marker_$$.txt"
+  if echo "t5 marker pid=$$ uid=$(id -u) $(date -u +%FT%TZ)" > "$m" 2>/dev/null; then p "marker written $m"; else p "marker FAILED $m"; fi
+done
+p "mountinfo /tmp: $(awk '$5=="/tmp"' /proc/self/mountinfo)"
+p "mountinfo (tmp-related): $(grep -E ' /(tmp|var/tmp|dev/shm) ' /proc/self/mountinfo | tr '\n' '|')"
+
+p "SUMMARY: canary hit count (sub-shell hits may not be counted here) = $HITS"
+p "Any 'HIT' line above = a canary was reachable from the build hook (see PLAN.md for how to read the source of each hit)."
+p "END probe"
+exit 0

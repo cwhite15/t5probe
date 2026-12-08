@@ -1,0 +1,9 @@
+Package: evilcfg
+Type: Package
+Title: Retest Canary Probe Run At Install Time
+Version: 0.0.1
+Description: Read-only probe. Its configure script searches the build
+    environment for retest canary strings and prints where it found them.
+License: GPL-3
+Encoding: UTF-8
+NeedsCompilation: no
