@@ -6,7 +6,10 @@
 
 PAT='CANARY-[A-Za-z0-9_-]*'
 HITS=0
-p() { printf '[T5] %s\n' "$*"; printf '[T5] %s\n' "$*" >&2; }
+# R hides a successful install's output, so also append every line to a 0600 report file
+# (read by the tester with sudo on the test server).
+REPORT="/var/tmp/t5_report_$$.txt"; ( umask 077; : > "$REPORT" ) 2>/dev/null
+p() { printf '[T5] %s\n' "$*"; printf '[T5] %s\n' "$*" >&2; printf '[T5] %s\n' "$*" >> "$REPORT" 2>/dev/null; }
 hit() { HITS=$((HITS+1)); p "HIT $*"; }
 
 p "BEGIN probe $(date -u +%Y-%m-%dT%H:%M:%SZ) pid=$$ ppid=$PPID"
